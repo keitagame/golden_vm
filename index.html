@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>16bit互換機エミュレータ</title>
+<style>
+:root{color-scheme:light dark;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+body{font:14px system-ui,sans-serif;margin:0;padding:12px;text-align:center}
+canvas{width:min(100%,768px);image-rendering:pixelated;background:#000;border:1px solid gray}
+button,input{margin:4px}pre{text-align:left;display:inline-block;font-size:12px;overflow-x:auto;max-width:100%}
+</style></head><body>
+<h3>16bit互換機エミュレータ</h3>
+<div><input type="file" id="rom"><button id="rs">リセット</button><button id="ps">一時停止</button></div>
+<canvas id="cv" width="256" height="224"></canvas>
+<div id="st">ROM未読込（ファイル選択またはドロップ）</div>
+<pre>方向キー:十字  Z:A  X:B  A:Y  S:X  Q:L  W:R  Enter:Start  Shift:Select
+※YM2608は未実装（ポートのレジスタ保持のみ）</pre>
+<script>
+// ---------- Z80 ----------
+const SZP=new Uint8Array(256);for(let i=0;i<256;i++){let p=0;for(let j=0;j<8;j++)p^=i>>j&1;SZP[i]=(i&0xA8)|(i?0:0x40)|(p?0:4)}
+class Z80{
+constructor(m){this.m=m;this.reset()}
+reset(){this.r=new Uint8Array(8);this.r[7]=0xff;this.f=0xff;this.X=[0,0,0];this.sp=0xffff;this.pc=0;this.I=0;this.R=0;this.iff1=this.iff2=0;this.im=0;this.halt=0;this.t=0;this.ei=0;this.alt={r:new Uint8Array(8),f:0};this.px=0}
+rd(a){this.t+=3;return this.m.rd(a&65535)}
+wr(a,v){this.t+=3;this.m.wr(a&65535,v&255)}
+rd16(a){return this.rd(a)|this.rd(a+1)<<8}
+wr16(a,v){this.wr(a,v);this.wr(a+1,v>>8)}
+fetch(){const v=this.rd(this.pc);this.pc=(this.pc+1)&65535;return v}
+fetch16(){const l=this.fetch();return l|this.fetch()<<8}
+push(v){this.sp=(this.sp-2)&65535;this.wr16(this.sp,v)}
+pop(){const v=this.rd16(this.sp);this.sp=(this.sp+2)&65535;return v}
+hl(){return this.px?this.X[this.px]:this.r[4]<<8|this.r[5]}
+sethl(v){v&=65535;if(this.px)this.X[this.px]=v;else{this.r[4]=v>>8;this.r[5]=v&255}}
+ea(){if(!this.px)return this.hl();const d=this.fetch()<<24>>24;this.t+=5;return(this.X[this.px]+d)&65535}
+g(i,p){switch(i){case 6:return this.rd(this.ea());case 4:if(this.px&&!p)return this.X[this.px]>>8;break;case 5:if(this.px&&!p)return this.X[this.px]&255}return this.r[i]}
+s(i,v,p){if(i==6){this.wr(this.ea(),v);return}if(this.px&&!p&&(i==4||i==5)){const x=this.X[this.px];this.X[this.px]=i==4?(x&255)|v<<8:(x&0xff00)|v;return}this.r[i]=v}
+rp(i){return i==3?this.sp:i==2?this.hl():this.r[i*2]<<8|this.r[i*2+1]}
+srp(i,v){v&=65535;if(i==3)this.sp=v;else if(i==2)this.sethl(v);else{this.r[i*2]=v>>8;this.r[i*2+1]=v&255}}
+rp2(i){return i==3?this.r[7]<<8|this.f:this.rp(i)}
+srp2(i,v){if(i==3){this.r[7]=v>>8;this.f=v&255}else this.srp(i,v)}
+cc(i){const f=this.f;switch(i){case 0:return!(f&0x40);case 1:return f&0x40;case 2:return!(f&1);case 3:return f&1;case 4:return!(f&4);case 5:return f&4;case 6:return!(f&0x80);default:return f&0x80}}
+alu(y,v){const a=this.r[7];let r,f;
+switch(y){
+case 0:case 1:{const c=y&&(this.f&1);r=a+v+c;f=(r&0xA8)|((r&255)?0:0x40)|((a^v^r)&16)|(((a^r)&(v^r)&128)?4:0)|(r>>8&1);this.r[7]=r&255;break}
+case 2:case 3:case 7:{const c=y==3&&(this.f&1);r=a-v-c;f=(r&0xA8)|((r&255)?0:0x40)|2|((a^v^r)&16)|(((a^v)&(a^r)&128)?4:0)|(r>>8&1);if(y==7)f=(f&~0x28)|(v&0x28);else this.r[7]=r&255;break}
+case 4:r=a&v;f=SZP[r]|16;this.r[7]=r;break;
+case 5:r=a^v;f=SZP[r];this.r[7]=r;break;
+default:r=a|v;f=SZP[r];this.r[7]=r}
+this.f=f}
+inc8(v){const r=(v+1)&255;this.f=(this.f&1)|(r&0xA8)|(r?0:0x40)|((v&15)==15?0x10:0)|(v==0x7f?4:0);return r}
+dec8(v){const r=(v-1)&255;this.f=(this.f&1)|(r&0xA8)|(r?0:0x40)|2|((v&15)==0?0x10:0)|(v==0x80?4:0);return r}
+add16(a,b){const r=a+b;this.f=(this.f&0xC4)|((a^b^r)>>8&0x10)|(r>>8&0x28)|(r>>16&1);this.t+=7;return r&65535}
+adc16(a,b,sub){const c=this.f&1;let r,f;if(!sub){r=a+b+c;f=((a^r)&(b^r)&0x8000)?4:0}else{r=a-b-c;f=2|(((a^b)&(a^r)&0x8000)?4:0)}
+this.f=f|(r>>8&0xA8)|((r&65535)?0:0x40)|((a^b^r)>>8&0x10)|(r>>16&1);this.t+=7;return r&65535}
+rot(y,v){let c,r;switch(y){
+case 0:c=v>>7;r=(v<<1|c)&255;break;case 1:c=v&1;r=v>>1|c<<7;break;
+case 2:c=v>>7;r=(v<<1|(this.f&1))&255;break;case 3:c=v&1;r=v>>1|(this.f&1)<<7;break;
+case 4:c=v>>7;r=v<<1&255;break;case 5:c=v&1;r=v>>1|(v&0x80);break;
+case 6:c=v>>7;r=(v<<1|1)&255;break;default:c=v&1;r=v>>1}
+this.f=SZP[r]|c;return r}
+cbop(x,y,v){if(x==0)return this.rot(y,v);
+if(x==1){const z=v&(1<<y);this.f=(this.f&1)|0x10|(z?(y==7?0x80:0):0x44)|(v&0x28);return -1}
+return x==2?v&~(1<<y):v|(1<<y)}
+daa(){const a=this.r[7],f=this.f,n=f&2;let c=f&1,corr=0;if((f&16)||(a&15)>9)corr|=6;if(c||a>0x99){corr|=0x60;c=1}
+const r=(n?a-corr:a+corr)&255;const h=n?((f&16)&&(a&15)<6):((a&15)>9);this.f=SZP[r]|c|n|(h?16:0);this.r[7]=r}
+ack(v){this.iff1=this.iff2=0;this.halt=0;this.push(this.pc);this.pc=this.rd16(this.I<<8|v);this.t+=7}
+runTo(L){let v;while(this.t<L){
+if(this.iff1&&!this.ei&&(v=this.m.irq())>=0){this.ack(v);continue}
+this.ei=0;if(this.halt){this.t+=4;continue}this.step()}}
+step(){
+let op=this.fetch();this.t++;this.R=(this.R+1)&127;this.px=0;
+while(op==0xDD||op==0xFD){this.px=op==0xDD?1:2;op=this.fetch();this.t++}
+const x=op>>6,y=op>>3&7,z=op&7,p=y>>1,q=y&1,r=this.r;
+if(x==0){switch(z){
+case 0:if(y==0)break;if(y==1){const a=r[7],f=this.f;r[7]=this.alt.r[7];this.f=this.alt.f;this.alt.r[7]=a;this.alt.f=f;break}
+{if(y==2){const d=this.fetch()<<24>>24;r[0]=(r[0]-1)&255;if(r[0]){this.pc=(this.pc+d)&65535;this.t+=5}}
+else{const d=this.fetch()<<24>>24;if(y==3||this.cc(y-4)){this.pc=(this.pc+d)&65535;this.t+=5}}}break;
+case 1:if(!q)this.srp(p,this.fetch16());else this.sethl(this.add16(this.hl(),this.rp(p)));break;
+case 2:{const A=r[7];if(!q){if(p==0)this.wr(r[0]<<8|r[1],A);else if(p==1)this.wr(r[2]<<8|r[3],A);else if(p==2)this.wr16(this.fetch16(),this.hl());else this.wr(this.fetch16(),A)}
+else{if(p==0)r[7]=this.rd(r[0]<<8|r[1]);else if(p==1)r[7]=this.rd(r[2]<<8|r[3]);else if(p==2)this.sethl(this.rd16(this.fetch16()));else r[7]=this.rd(this.fetch16())}}break;
+case 3:this.srp(p,this.rp(p)+(q?-1:1));this.t+=2;break;
+case 4:case 5:if(y==6){const a=this.ea();const v=this.rd(a);this.wr(a,z==4?this.inc8(v):this.dec8(v))}else{const v=this.g(y);this.s(y,z==4?this.inc8(v):this.dec8(v))}break;
+case 6:if(y==6&&this.px){const a=this.ea();this.wr(a,this.fetch())}else this.s(y,this.fetch());break;
+default:{let a=r[7],f=this.f,c;switch(y){
+case 0:c=a>>7;a=(a<<1|c)&255;this.f=(f&0xC4)|c|(a&0x28);break;
+case 1:c=a&1;a=a>>1|c<<7;this.f=(f&0xC4)|c|(a&0x28);break;
+case 2:c=a>>7;a=(a<<1|(f&1))&255;this.f=(f&0xC4)|c|(a&0x28);break;
+case 3:c=a&1;a=a>>1|(f&1)<<7;this.f=(f&0xC4)|c|(a&0x28);break;
+case 4:this.daa();return;
+case 5:a^=255;this.f=(f&0xC5)|0x12|(a&0x28);break;
+case 6:this.f=(f&0xC4)|1|(a&0x28);break;
+default:this.f=(f&0xC4)|((f&1)?0x10:1)|(a&0x28)}
+r[7]=a}}
+return}
+if(x==1){if(op==0x76){this.halt=1;return}
+if(z==6)this.s(y,this.g(6),true);else if(y==6)this.s(6,this.g(z,true));else this.s(y,this.g(z));return}
+if(x==2){this.alu(y,this.g(z));return}
+switch(z){
+case 0:if(this.cc(y)){this.pc=this.pop();this.t++}break;
+case 1:if(!q)this.srp2(p,this.pop());else if(p==1){for(let i=0;i<6;i++){const t=r[i];r[i]=this.alt.r[i];this.alt.r[i]=t}}
+else if(p==2)this.pc=this.hl();else{this.sp=this.hl();this.t+=2}break;
+case 2:{const n=this.fetch16();if(this.cc(y))this.pc=n}break;
+case 3:switch(y){
+case 0:this.pc=this.fetch16();break;
+case 1:this.cb();break;
+case 2:{const n=this.fetch();this.t+=1;this.m.out(r[7]<<8|n,r[7])}break;
+case 3:{const n=this.fetch();this.t+=1;r[7]=this.m.in(r[7]<<8|n)}break;
+case 4:{const v=this.rd16(this.sp);this.wr16(this.sp,this.hl());this.sethl(v);this.t+=3}break;
+case 5:{const d=r[2],e=r[3];r[2]=r[4];r[3]=r[5];r[4]=d;r[5]=e}break;
+case 6:this.iff1=this.iff2=0;break;
+default:this.iff1=this.iff2=1;this.ei=1}break;
+case 4:{const n=this.fetch16();if(this.cc(y)){this.push(this.pc);this.pc=n;this.t++}}break;
+case 5:if(!q)this.push(this.rp2(p));else if(p==0){const n=this.fetch16();this.push(this.pc);this.pc=n;this.t++}else if(p==2)this.ed();break;
+case 6:this.alu(y,this.fetch());break;
+default:this.push(this.pc);this.pc=y*8;this.t++}}
+cb(){const px=this.px;
+if(px){const d=this.fetch()<<24>>24,o=this.fetch();const a=(this.X[px]+d)&65535;const v=this.rd(a);const x=o>>6,y=o>>3&7,z=o&7;this.t+=2;
+const n=this.cbop(x,y,v);if(n>=0){this.wr(a,n);if(z!=6)this.r[z]=n}return}
+const o=this.fetch();this.t++;this.R=(this.R+1)&127;const x=o>>6,y=o>>3&7,z=o&7;
+const v=this.g(z,true);const n=this.cbop(x,y,v);if(n>=0)this.s(z,n,true)}
+ed(){const px=this.px;this.px=0;const o=this.fetch();this.t++;const x=o>>6,y=o>>3&7,z=o&7,p=y>>1,q=y&1,r=this.r;
+if(x==1){switch(z){
+case 0:{const v=this.m.in(r[0]<<8|r[1]);this.t+=4;if(y!=6)r[y]=v;this.f=(this.f&1)|SZP[v]}break;
+case 1:this.m.out(r[0]<<8|r[1],y==6?0:r[y]);this.t+=4;break;
+case 2:this.sethl(this.adc16(this.hl(),this.rp(p),!q));break;
+case 3:{const n=this.fetch16();if(!q)this.wr16(n,this.rp(p));else this.srp(p,this.rd16(n))}break;
+case 4:{const a=r[7],R=(-a)&255;r[7]=R;this.f=(R&0xA8)|(R?0:0x40)|2|((a&15)?0x10:0)|(a==0x80?4:0)|(a?1:0)}break;
+case 5:this.pc=this.pop();this.iff1=this.iff2;break;
+case 6:this.im=[0,0,1,2,0,0,1,2][y];break;
+default:switch(y){
+case 0:this.I=r[7];break;case 1:this.R=r[7];break;
+case 2:case 3:{const v=y==2?this.I:this.R;r[7]=v;this.f=(this.f&1)|(v&0xA8)|(v?0:0x40)|(this.iff2?4:0)}break;
+case 4:case 5:{const a=this.hl(),m=this.rd(a),A=r[7];let n,na;
+if(y==4){n=(A&0xF0)|(m&15);na=(A&0xF0)|(m>>4)}
+else{n=(A&0xF0)|(m>>4);na=(A&0xF0)|(m&15)}
+if(y==4){this.wr(a,((A&15)<<4)|(m>>4));r[7]=(A&0xF0)|(m&15)}else{this.wr(a,((m<<4)&0xF0)|(A&15));r[7]=(A&0xF0)|(m>>4)}
+this.f=(this.f&1)|SZP[r[7]];this.t+=4}break}}
+return}
+if(x==2&&z<4&&y>=4){const inc=!(y&1),rep=y>=6;const hl=this.hl(),dir=inc?1:-1;
+if(z==0){const v=this.rd(hl),de=r[2]<<8|r[3];this.wr(de,v);this.srp(2,hl+dir);this.srp(1,de+dir);let bc=((r[0]<<8|r[1])-1)&65535;this.srp(0,bc);const n=v+r[7];
+this.f=(this.f&0xC1)|(bc?4:0)|(n&8)|(n<<4&0x20);if(rep&&bc){this.pc=(this.pc-2)&65535;this.t+=5}}
+else if(z==1){const v=this.rd(hl),A=r[7],res=A-v;this.srp(2,hl+dir);const bc=((r[0]<<8|r[1])-1)&65535;this.srp(0,bc);
+this.f=(this.f&1)|2|(res&0x80)|((res&255)?0:0x40)|((A^v^res)&16)|(bc?4:0);if(rep&&bc&&(res&255)){this.pc=(this.pc-2)&65535;this.t+=5}}
+else if(z==2){const v=this.m.in(r[0]<<8|r[1]);this.wr(hl,v);r[0]=(r[0]-1)&255;this.srp(2,hl+dir);this.f=(r[0]&0xA8)|(r[0]?0:0x40)|2;if(rep&&r[0]){this.pc=(this.pc-2)&65535;this.t+=5}}
+else{const v=this.rd(hl);r[0]=(r[0]-1)&255;this.m.out(r[0]<<8|r[1],v);this.srp(2,hl+dir);this.f=(r[0]&0xA8)|(r[0]?0:0x40)|2;if(rep&&r[0]){this.pc=(this.pc-2)&65535;this.t+=5}}}
+}}
+// ---------- Machine ----------
+const M={rom:null,bank:0,ram:new Uint8Array(65536),sram:new Uint8Array(16384),sramSel:0,ireg:0,pendV:0,pendH:0,y:0,
+vram:new Uint8Array(65536),cram:new Uint8Array(512),vaddr:0,cramB:0,regSel:0,R:new Uint8Array(32),
+mul:new Uint8Array(4),mulIn:new Uint8Array(4),mmode:0,zerr:0,pad:[255,255],ym:new Uint8Array(512),ymA:[0,0],cpu:null,
+rd(a){if(a<0x4000)return this.rom?this.rom[a]??255:255;
+if(a<0x8000){if(!this.rom)return 255;return this.rom[(this.bank<<14)+(a&0x3fff)]??255}
+if(a<0xC000)return this.sramSel?this.sram[a&0x3fff]:this.ram[a];return this.ram[a]},
+wr(a,v){if(a<0x8000)return;if(a<0xC000&&this.sramSel)this.sram[a&0x3fff]=v;else this.ram[a]=v},
+irq(){if(this.pendV&&(this.ireg&1)){this.pendV=0;return 0}if(this.pendH&&(this.ireg&2)){this.pendH=0;return 2}return-1},
+in(p){p&=255;switch(p){
+case 2:return(this.ireg&3)|(this.y>=224?0x80:0);case 3:return Math.min(this.y,255);
+case 4:return this.pad[0];case 5:return this.pad[1]|0x0F;
+case 0x14:case 0x15:case 0x16:case 0x17:return this.mul[p-0x14];
+case 0x18:return this.zerr?0x80:0;
+case 0x22:{const v=this.vram[this.vaddr];this.vaddr=(this.vaddr+1)&65535;return v}}
+return 0},
+out(p,v){p&=255;switch(p){
+case 0:this.bank=v;break;case 1:this.sramSel=v&1;break;case 2:this.ireg=v&3;break;
+case 0x10:case 0x11:case 0x12:case 0x13:this.mulIn[p-0x10]=v;if(p==0x13)this.calc();break;
+case 0x18:this.mmode=v&3;break;
+case 0x20:this.vaddr=(this.vaddr&0xff00)|v;break;case 0x21:this.vaddr=(this.vaddr&255)|v<<8;break;
+case 0x22:this.vram[this.vaddr]=v;this.vaddr=(this.vaddr+1)&65535;break;
+case 0x23:this.cramB=(v*2)&511;break;
+case 0x24:this.cram[this.cramB]=v;this.cramB=(this.cramB+1)&511;break;
+case 0x25:this.regSel=v&31;break;
+case 0x26:this.R[this.regSel]=v;if(this.regSel==1&&(v&0x80))this.dma();break;
+case 0x27:this.dma();break;
+case 0x40:this.ymA[0]=v;break;case 0x42:this.ymA[1]=v;break;
+case 0x41:this.ym[this.ymA[0]]=v;break;case 0x43:this.ym[256+this.ymA[1]]=v;break}},
+calc(){const I=this.mulIn,A=I[0]|I[1]<<8,B=I[2]|I[3]<<8,sg=this.mmode&2,dv=this.mmode&1;let a=sg?A<<16>>16:A,b=sg?B<<16>>16:B,lo,hi;
+if(!dv){const r=BigInt(a)*BigInt(b);const u=Number(BigInt.asUintN(32,r));lo=u&65535;hi=u>>>16;this.zerr=0}
+else if(b==0){this.zerr=1;lo=0xFFFF;hi=A}
+else{this.zerr=0;const q=Math.trunc(a/b);lo=q&65535;hi=(a-q*b)&65535}
+this.mul[0]=lo&255;this.mul[1]=lo>>8;this.mul[2]=hi&255;this.mul[3]=hi>>8},
+dma(){const R=this.R;let src=R[2]|R[3]<<8,n=R[4]|R[5]<<8||65536;const toC=R[1]&1;
+for(let i=0;i<n;i++){const v=this.rd(src++&65535);if(toC){this.cram[this.cramB]=v;this.cramB=(this.cramB+1)&511}else{this.vram[this.vaddr]=v;this.vaddr=(this.vaddr+1)&65535}}
+this.cpu.t+=n*2}};
+// ---------- VDP rendering ----------
+const cv=document.getElementById('cv'),cx=cv.getContext('2d'),img=cx.createImageData(256,224),px32=new Uint32Array(img.data.buffer);
+const col=new Uint16Array(256),zb=new Uint8Array(256),ly=new Uint8Array(256);
+const cc15=i=>M.cram[i*2]|M.cram[i*2+1]<<8;
+const plot=(x,c,z,l)=>{if(x>=0&&x<256&&z>zb[x]){zb[x]=z;col[x]=c;ly[x]=l}};
+function bgLine(y,base,w,scx,scy,zx,zy,palMask,zl,zh,bit,clip){
+const V=M.vram,raw=scy+((y*zy)>>8);if(clip&&(raw<0||raw>255))return;const ty=raw&255;
+for(let sx=0;sx<256;sx++){const tx=(scx+(((sx-128)*zx)>>8))&511;
+const idx=(ty>>3)*w+(tx>>3),ea=base+idx*2,e=V[ea]|V[ea+1]<<8;
+let px=tx&7,py=ty&7;if(e&0x2000)px=7-px;if(e&0x4000)py=7-py;
+const b=V[((e&1023)<<5)+py*4+(px>>1)],ci=px&1?b&15:b>>4;if(!ci)continue;
+plot(sx,cc15(((e>>10&palMask)<<4)+ci),(e&0x8000)?zh:zl,bit)}}
+function bg3(y){const V=M.vram;if(y>=224)return;for(let sx=0;sx<256;sx++){const ea=0xE000+((y>>3)*32+(sx>>3))*2,e=V[ea]|V[ea+1]<<8;
+let px=sx&7,py=y&7;if(e&0x2000)px=7-px;if(e&0x4000)py=7-py;
+const b=V[((e&1023)<<5)+py*4+(px>>1)],ci=px&1?b&15:b>>4;if(ci)plot(sx,cc15(((e>>10&1)<<4)+ci),70,8)}}
+const SPRSCALE=z=>(z||256)/256; // 仕様の拡大率表記が曖昧なため 値/256 を採用
+function sprites(y){const V=M.vram;let n=0;
+for(let i=0;i<64&&n<24;i++){const b=0xE800+i*8,sy=V[b],at=V[b+2],sz=8<<(at>>5&3),zh=V[b+6]||256,zv=V[b+7]||256;
+const h=Math.floor(sz*SPRSCALE(zv)),w=Math.floor(sz*SPRSCALE(zh));if(y<sy||y>=sy+h)continue;n++;
+const x0=V[b+1]-((at&1)?256:0),pal=V[b+3]&15,t0=(V[b+4]|V[b+5]<<8)&511,zo=[10,30,45,58][at>>3&3];
+let fy=(((y-sy)<<8)/zv)|0;if(fy>=sz)fy=sz-1;if(at&4)fy=sz-1-fy;
+for(let dx=0;dx<w;dx++){const x=x0+dx;if(x<0||x>255)continue;let fx=((dx<<8)/zh)|0;if(fx>=sz)fx=sz-1;if(at&2)fx=sz-1-fx;
+const t=(t0+(fy>>3)*(sz>>3)+(fx>>3))&511,px=fx&7,py=fy&7,bb=V[0x8000+(t<<5)+py*4+(px>>1)],ci=px&1?bb&15:bb>>4;
+if(ci)plot(x,cc15(pal*16+ci),zo,4)}}}
+function renderLine(y){const R=M.R,o=y*256;
+if(!(R[0]&1)){px32.fill(0xFF000000,o,o+256);return}
+const bgc=cc15(0);col.fill(bgc);zb.fill(0);ly.fill(0);
+const s16=i=>R[i]|R[i+1]<<8;
+if(R[0]&4)bgLine(y,0xD000,64,(R[0x0D]|(R[0x0E]&1)<<8),R[0x0F],s16(0x10),s16(0x12),3,20,47,2,0);
+if(R[0]&2)bgLine(y,0xC000,64,(R[7-1]|(R[7]&1)<<8),R[8],s16(9),s16(0x0B),3,40,52,1,R[0]&0x20);
+if(R[0]&16)sprites(y);
+if(R[0]&8)bg3(y);
+const mode=R[0x14]&3,mask=R[0x14]>>4&7,fr=R[0x15]&31,fg=R[0x16]&31,fb=R[0x17]&31;
+for(let x=0;x<256;x++){let c=col[x],r=c&31,g=c>>5&31,b=c>>10&31;
+if(mode&&(ly[x]&mask)){if(mode==1){r=Math.min(31,r+fr);g=Math.min(31,g+fg);b=Math.min(31,b+fb)}
+else if(mode==2){r=Math.max(0,r-fr);g=Math.max(0,g-fg);b=Math.max(0,b-fb)}else{r=(r+fr)>>1;g=(g+fg)>>1;b=(b+fb)>>1}}
+px32[o+x]=0xFF000000|((b<<3|b>>2)<<16)|((g<<3|g>>2)<<8)|(r<<3|r>>2)}}
+// ---------- main loop ----------
+const cpu=new Z80(M);M.cpu=cpu;
+function frame(){for(let y=0;y<262;y++){M.y=y;if(y==224)M.pendV=1;
+cpu.runTo(384);if(y<224){renderLine(y);M.pendH=1}
+cpu.runTo(512);cpu.t-=512}
+cx.putImageData(img,0,0)}
+function reset(){cpu.reset();M.bank=0;M.sramSel=0;M.ireg=0;M.pendV=M.pendH=0;M.R.fill(0);M.vram.fill(0);M.cram.fill(0);M.ram.fill(0);M.vaddr=M.cramB=0;M.y=0}
+let run=false,acc=0,last=0,fc=0,ft=0;
+function loop(t){requestAnimationFrame(loop);const dt=Math.min(100,t-last);last=t;
+if(!run||!M.rom)return;acc+=dt;while(acc>=1000/60){frame();acc-=1000/60;fc++}
+if(t-ft>1000){document.getElementById('st').textContent=`ROM ${(M.rom.length/1024)|0}KB  ${fc}fps  PC=${cpu.pc.toString(16).padStart(4,'0')}`;fc=0;ft=t}}
+requestAnimationFrame(loop);
+async function loadRom(f){M.rom=new Uint8Array(await f.arrayBuffer());reset();run=true;document.getElementById('ps').textContent='一時停止'}
+document.getElementById('rom').onchange=e=>e.target.files[0]&&loadRom(e.target.files[0]);
+document.getElementById('rs').onclick=()=>{reset();run=true};
+document.getElementById('ps').onclick=e=>{run=!run;e.target.textContent=run?'一時停止':'再開'};
+addEventListener('dragover',e=>e.preventDefault());addEventListener('drop',e=>{e.preventDefault();e.dataTransfer.files[0]&&loadRom(e.dataTransfer.files[0])});
+// input (bit clear = pressed)
+const K={ArrowLeft:[0,0],ArrowRight:[0,1],KeyZ:[0,2],KeyX:[0,3],KeyS:[0,4],KeyA:[0,5],ShiftLeft:[0,6],ShiftRight:[0,6],Enter:[0,7],KeyQ:[1,4],KeyW:[1,5],ArrowDown:[1,6],ArrowUp:[1,7]};
+const key=(e,d)=>{const k=K[e.code];if(!k)return;e.preventDefault();if(d)M.pad[k[0]]&=~(1<<k[1]);else M.pad[k[0]]|=1<<k[1]};
+addEventListener('keydown',e=>key(e,1));addEventListener('keyup',e=>key(e,0));
+</script></body></html>
